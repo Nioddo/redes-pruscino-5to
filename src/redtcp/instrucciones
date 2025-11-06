@@ -1,0 +1,14 @@
+comando incial para parase en la carpeta:
+
+javac -d out -cp src src/redtcp/*.java
+
+
+Ejecutar pcs
+
+java -cp out redtcp.Main PC1
+
+java -cp out redtcp.Main PC2
+
+java -cp out redtcp.Main PC3
+
+java -cp out redtcp.Main PC4

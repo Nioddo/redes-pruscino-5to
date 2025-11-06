@@ -1,252 +1,404 @@
 package redtcp;
 
-import java.io.*;
-import java.net.*;
-import java.util.*;
+import javax.crypto.SecretKey;
+import java.io.File;
+import java.security.KeyPair;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-public class DispositivoBase {
-    // --- Atributos de la clase ---
-    protected String nombre;
-    protected int puerto;
-    protected Map<String, String> tablaRutas = new ConcurrentHashMap<>();
-    protected Map<String, Integer> puertosDispositivos = new ConcurrentHashMap<>();
-    protected Map<String, String> ipsDispositivos = new ConcurrentHashMap<>();
-    protected Map<String, Boolean> saludoPendientePorDestino = new ConcurrentHashMap<>();
-    protected Map<String, Long> ultimaDataPorDestino = new ConcurrentHashMap<>();
+/**
+ * Alta Cohesión: Esta clase es el "cerebro" o "núcleo del protocolo".
+ * (Versión 100% automática, sin get_key)
+ */
+public class DispositivoBase implements GestorComandos {
+
+    // --- Componentes ---
+    protected final ConfiguracionDispositivo config;
+    private final GestorRed gestorRed;
+    private final InterfazUsuario ui;
+
+    // --- Atributos de Estado ---
     private final Map<Long, Long> pingsEnviados = new ConcurrentHashMap<>();
-    // SE ELIMINÓ: private final Map<String, Boolean> advertenciaSesionEnviada ...
     private static long messageIdCounter = 0;
-    private static final int TTL_INICIAL = 15;
-    // SE ELIMINARON: constantes de TIMEOUT y ADVERTENCIA
 
-    public DispositivoBase(String nombre, int puerto) {
-        this.nombre = nombre;
-        this.puerto = puerto;
-        cargarConfiguracion("network_config.txt");
+    // --- Constante de Timeout (en milisegundos) ---
+    private static final long SESSION_TIMEOUT_MS = 15000; // 15 segundos
+
+    // --- Atributos de Criptografía ---
+    private PrivateKey miClavePrivada;
+    private PublicKey miClavePublica;
+    private final Map<String, PublicKey> clavesPublicas = new ConcurrentHashMap<>();
+    private final Map<String, SecretKey> clavesDeSesion = new ConcurrentHashMap<>();
+
+    // --- Map para rastrear la actividad de la sesión ---
+    private final Map<String, Long> sessionActivityTimestamps = new ConcurrentHashMap<>();
+
+    private final String hashAlgorithm;
+    private final Map<String, Boolean> helloPendiente = new ConcurrentHashMap<>();
+
+    /**
+     * Constructor refactorizado. Construye sus componentes (UI y Red).
+     */
+    public DispositivoBase(ConfiguracionDispositivo config) {
+        this.config = config;
+        this.hashAlgorithm = config.getHashAlgorithm();
+
+        // Inyectamos 'this' (que es un GestorComandos) a la UI.
+        this.ui = new InterfazUsuario(config.getNombre(), this);
+
+        // Inyectamos los métodos de callback (procesar y loguear) al GestorRed.
+        this.gestorRed = new GestorRed(this::procesarMensaje, this.ui::logError);
+
+        cargarClavesPropias(config.getNombre(), config.getRsaKeySize());
     }
 
+    /**
+     * Inicia la ejecución del dispositivo (ahora orquesta los componentes).
+     */
     public void run() {
-        mostrarBanner();
-        iniciarServidor();
-        // SE ELIMINÓ: la llamada a iniciarMonitorDeSesiones();
-        consola();
+        ui.mostrarBanner(config.getPuerto());
+        gestorRed.iniciarServidor(config.getPuerto());
+        ui.consola(); // Esto bloquea el hilo principal, el servidor corre en su propio hilo.
     }
 
-    private void mostrarBanner() {
-        System.out.println(Color.CYAN + "========================================" + Color.RESET);
-        System.out.println(Color.CYAN + "  Dispositivo: " + Color.YELLOW + String.format("%-20s", nombre) + Color.CYAN + "  " + Color.RESET);
-        System.out.println(Color.CYAN + "  Puerto: " + Color.YELLOW + String.format("%-26d", puerto) + Color.CYAN + "" + Color.RESET);
-        System.out.println(Color.CYAN + "========================================" + Color.RESET);
-    }
-
-    // SE ELIMINÓ: El método completo iniciarMonitorDeSesiones()
-
-    private void logEvento(String color, String header, String content) {
-        System.out.print("\r" + " ".repeat(80) + "\r");
-        System.out.println(color + header + Color.RESET);
-        if (content != null && !content.isEmpty()) {
-            System.out.println(color + "      └─ \"" + content + "\"" + Color.RESET);
-        }
-        System.out.print(Color.GREEN + "[" + nombre + "]> " + Color.RESET);
-    }
-
-    // SE ELIMINÓ: El método logAlerta(), ya no es necesario.
-
-    private void cargarConfiguracion(String nombreArchivo) {
-        try (BufferedReader reader = new BufferedReader(new FileReader(nombreArchivo))) {
-            String linea; String seccionActual = "";
-            System.out.println(Color.CYAN + "[" + nombre + "] Cargando configuración desde " + nombreArchivo + Color.RESET);
-            while ((linea = reader.readLine()) != null) {
-                linea = linea.trim(); if (linea.startsWith("#") || linea.isEmpty()) continue;
-                if (linea.startsWith("[") && linea.endsWith("]")) { seccionActual = linea; continue; }
-                if (seccionActual.equalsIgnoreCase("[Devices]")) { String[] p = linea.split("="); String[] a = p[1].split(":"); ipsDispositivos.put(p[0], a[0]); puertosDispositivos.put(p[0], Integer.parseInt(a[1]));
-                } else if (seccionActual.equalsIgnoreCase("[" + this.nombre + " Routes]")) { String[] p = linea.split("="); tablaRutas.put(p[0], p[1]); }
+    private void cargarClavesPropias(String nombre, int rsaKeySize) {
+        try {
+            File pubFile = new File(nombre + ".pub");
+            File privFile = new File(nombre + ".priv");
+            if (!pubFile.exists() || !privFile.exists()) {
+                ui.logEvento(Color.YELLOW, "No se encontraron claves RSA. Generando nuevas...", null);
+                KeyPair keyPair = CryptoManager.generateRsaKeyPair(rsaKeySize);
+                CryptoManager.saveKeyPair(nombre, keyPair);
             }
-            System.out.println(Color.GREEN + "[" + nombre + "] Configuración cargada. Rutas conocidas: " + tablaRutas.keySet() + Color.RESET);
-        } catch (Exception e) { System.out.println(Color.RED + "[" + nombre + "] ERROR CRÍTICO al leer config: " + e.getMessage() + Color.RESET); System.exit(1); }
+            miClavePublica = CryptoManager.loadPublicKey(nombre + ".pub");
+            miClavePrivada = CryptoManager.loadPrivateKey(nombre + ".priv");
+            ui.logEvento(Color.GREEN, "Claves RSA propias cargadas para " + nombre + ".", null);
+        } catch (Exception e) {
+            ui.logAlerta("ERROR CRÍTICO al cargar/generar claves", e.getMessage());
+            System.exit(1);
+        }
     }
 
-    private void iniciarServidor() {
-        new Thread(() -> { try (ServerSocket serverSocket = new ServerSocket(puerto)) { while (true) { try (Socket socket = serverSocket.accept(); ObjectInputStream in = new ObjectInputStream(socket.getInputStream())) { Mensaje msg = (Mensaje) in.readObject(); procesarMensaje(msg); } catch (Exception e) { e.printStackTrace(); } } } catch (IOException e) { e.printStackTrace(); } }).start();
+    // --- MÉTODO: Lógica de Timeout (Alta Cohesión) ---
+    private void checkSessionTimeout(String peerName) {
+        Long lastActivity = sessionActivityTimestamps.get(peerName);
+        if (lastActivity == null) {
+            return;
+        }
+
+        long elapsed = System.currentTimeMillis() - lastActivity;
+        if (elapsed > SESSION_TIMEOUT_MS) {
+            // --- ¡TIMEOUT! ---
+            clavesDeSesion.remove(peerName);
+            sessionActivityTimestamps.remove(peerName);
+            ui.logEvento(Color.YELLOW, "! [Sesión Expirada] La sesión segura con " + peerName + " ha caducado.", "Se requiere 'hello'.");
+        }
     }
+
+    // --- Lógica del Protocolo (Recepción) ---
 
     protected void procesarMensaje(Mensaje msg) {
-        if (msg.destino.equals(nombre)) {
+        if (msg.contenido == null) {
+            ui.logAlerta("Mensaje corrupto recibido", "El contenido del mensaje es nulo. Origen: " + msg.origen);
+            return;
+        }
+
+        if (msg.destino.equals(config.getNombre())) {
+            // El mensaje es para mí
             switch (msg.tipo.toUpperCase()) {
-                case "ACK":
-                    logEvento(Color.CYAN, String.format("✔ [ACK] Entrega confirmada de %s para mensaje ID %s", msg.origen, msg.contenido), null);
+                case "KEY_REQUEST":
+                    ui.logEvento(Color.CYAN, "<< [KEY_REQUEST] " + msg.origen + " solicita mi clave pública.", null);
+                    enviarClavePublica(msg.origen);
                     break;
-                case "DATA":
-                    logEvento(Color.GREEN, String.format("<< [DATA] Recibido de %s (ID: %d)", msg.origen, msg.id), msg.contenido);
-                    enviarAck(msg.origen, msg.id);
+                case "KEY_REPLY":
+                    procesarRespuestaDeClave(msg);
+                    break;
+                case "SECURE_HELLO":
+                    procesarSecureHello(msg);
+                    break;
+                case "SECURE_DATA":
+                    procesarSecureData(msg);
                     break;
                 case "PING":
-                    enviarMensaje(msg.origen, "PONG", String.valueOf(msg.id), true);
+                    byte[] pingPayload = msg.contenido.get("payload");
+                    if (pingPayload == null) { ui.logAlerta("Mensaje PING malformado", "No se encontró 'payload'. Origen: " + msg.origen); return; }
+                    InfoRuta rutaPing = resolverSiguienteSalto(msg.origen);
+                    if (rutaPing == null) return;
+                    long pingId = Long.parseLong(new String(pingPayload));
+                    Mensaje pongMsg = new Mensaje("PONG", config.getNombre(), msg.origen, msg.contenido, pingId, config.getTtlInicial());
+                    gestorRed.enviar(pongMsg, rutaPing.ip, rutaPing.puerto);
+                    ui.logEvento(Color.CYAN, ">> [PONG] Respondiendo a " + msg.origen, null);
                     break;
                 case "PONG":
-                    Long tInicio = pingsEnviados.remove(Long.parseLong(msg.contenido));
-                    if (tInicio != null) logEvento(Color.CYAN, String.format("<< [PONG] Respuesta de %s en %dms", msg.origen, System.currentTimeMillis() - tInicio), null);
-                    break;
-                case "TRACE":
-                    enviarMensaje(msg.origen, "TRACE_REPLY", msg.contenido + " -> " + this.nombre, true);
-                    break;
-                case "TRACE_REPLY":
-                    logEvento(Color.CYAN, "<< [TRACE] Ruta completa recibida", "Ruta: " + msg.contenido);
+                    byte[] pongPayload = msg.contenido.get("payload");
+                    if (pongPayload == null) { ui.logAlerta("Mensaje PONG malformado", "No se encontró 'payload'. Origen: " + msg.origen); return; }
+                    Long tInicio = pingsEnviados.remove(Long.parseLong(new String(pongPayload)));
+                    if (tInicio != null) ui.logEvento(Color.CYAN, String.format("<< [PONG] Respuesta de %s en %dms", msg.origen, System.currentTimeMillis() - tInicio), null);
                     break;
                 default:
-                    logEvento(Color.GREEN, String.format("<< [%s] Recibido de %s (ID: %d)", msg.tipo.toUpperCase(), msg.origen, msg.id), msg.contenido);
+                    ui.logAlerta("Tipo de mensaje desconocido recibido: " + msg.tipo, "Origen: " + msg.origen);
             }
         } else {
-            if (msg.tipo.equalsIgnoreCase("TRACE")) msg.contenido += " -> " + this.nombre;
+            // No es para mí, lo reenvío
             reenviarMensaje(msg);
         }
     }
 
-    private void enviarAck(String destino, long id) { enviarMensaje(destino, "ACK", String.valueOf(id), true); }
+    private void enviarClavePublica(String destino) {
+        try {
+            InfoRuta ruta = resolverSiguienteSalto(destino);
+            if (ruta == null) return;
+            byte[] pubKeyBytes = miClavePublica.getEncoded();
+            Map<String, byte[]> contenido = Map.of("publicKey", pubKeyBytes);
+            Mensaje msg = new Mensaje("KEY_REPLY", config.getNombre(), destino, contenido, ++messageIdCounter, config.getTtlInicial());
+            gestorRed.enviar(msg, ruta.ip, ruta.puerto);
+            ui.logEvento(Color.CYAN, ">> [KEY_REPLY] Enviando mi clave pública a " + destino, null);
+        } catch (Exception e) {
+            ui.logAlerta("Error al enviar clave pública", e.getMessage());
+        }
+    }
+
+    private void procesarRespuestaDeClave(Mensaje msg) {
+        try {
+            byte[] pubKeyBytes = msg.contenido.get("publicKey");
+            if (pubKeyBytes == null) {
+                ui.logAlerta("Respuesta de clave inválida", "El mensaje KEY_REPLY de " + msg.origen + " no contenía 'publicKey'.");
+                return;
+            }
+            PublicKey claveRecibida = CryptoManager.publicKeyFromBytes(pubKeyBytes);
+            clavesPublicas.put(msg.origen, claveRecibida);
+            ui.logEvento(Color.GREEN, "✔ [Clave Pública Recibida] La clave de " + msg.origen + " ha sido almacenada.", null);
+
+            if (helloPendiente.remove(msg.origen) != null) {
+                ui.logEvento(Color.CYAN, "Clave recibida. Iniciando 'hello' pendiente a " + msg.origen + "...", null);
+                manejarHello(msg.origen);
+            }
+
+        } catch (Exception e) {
+            ui.logAlerta("Error procesando clave de " + msg.origen, e.getMessage());
+        }
+    }
+
+    private void procesarSecureHello(Mensaje msg) {
+        try {
+            ui.logEvento(Color.YELLOW, "<< [SECURE_HELLO] Petición de sesión segura de " + msg.origen, null);
+
+            byte[] claveSesionCifrada = msg.contenido.get("sessionKey");
+            byte[] hashFirmado = msg.contenido.get("signature");
+            byte[] senderPubKeyBytes = msg.contenido.get("senderPublicKey");
+
+            if (claveSesionCifrada == null || hashFirmado == null || senderPubKeyBytes == null) {
+                ui.logAlerta("Mensaje SECURE_HELLO malformado", "Falta 'sessionKey', 'signature' o 'senderPublicKey'. Origen: " + msg.origen);
+                return;
+            }
+
+            PublicKey clavePublicaEmisor;
+            try {
+                clavePublicaEmisor = CryptoManager.publicKeyFromBytes(senderPubKeyBytes);
+                clavesPublicas.put(msg.origen, clavePublicaEmisor);
+            } catch (Exception e_key) {
+                ui.logAlerta("Fallo de criptografía", "Clave pública recibida de " + msg.origen + " en SECURE_HELLO está corrupta.");
+                return;
+            }
+
+            byte[] claveSesionBytes = CryptoManager.decrypt(miClavePrivada, claveSesionCifrada, "RSA");
+            byte[] hashRecibido = CryptoManager.decrypt(clavePublicaEmisor, hashFirmado, "RSA");
+            byte[] hashCalculado = CryptoManager.hash(claveSesionBytes, this.hashAlgorithm);
+
+            if (Arrays.equals(hashRecibido, hashCalculado)) {
+                SecretKey claveDeSesion = CryptoManager.keyFromBytes(claveSesionBytes);
+                clavesDeSesion.put(msg.origen, claveDeSesion);
+                sessionActivityTimestamps.put(msg.origen, System.currentTimeMillis()); // Inicia timer
+                ui.logEvento(Color.GREEN, "✔ [Sesión Segura Establecida] con " + msg.origen, "La clave de sesión ha sido verificada y almacenada.");
+            } else {
+                ui.logAlerta("FALLO DE AUTENTICIDAD en SECURE_HELLO", "El hash de la clave de sesión no coincide. Origen: " + msg.origen);
+            }
+        } catch (Exception e) {
+            ui.logAlerta("Error de criptografía en SECURE_HELLO", e.getMessage());
+        }
+    }
+
+    private void procesarSecureData(Mensaje msg) {
+        try {
+            checkSessionTimeout(msg.origen); // Comprueba timeout
+            SecretKey claveDeSesion = clavesDeSesion.get(msg.origen);
+            if (claveDeSesion == null) {
+                ui.logAlerta("Fallo de sesión", "Mensaje SECURE_DATA recibido de " + msg.origen + " sin una sesión segura establecida (o la sesión expiró).");
+                return;
+            }
+            sessionActivityTimestamps.put(msg.origen, System.currentTimeMillis()); // Reinicia timer
+
+            PublicKey clavePublicaEmisor = clavesPublicas.get(msg.origen);
+            if (clavePublicaEmisor == null) {
+                ui.logAlerta("Fallo de autenticidad", "No se encontró la clave pública para " + msg.origen);
+                return;
+            }
+            byte[] datosCifrados = msg.contenido.get("data");
+            byte[] hashFirmado = msg.contenido.get("signature");
+            if (datosCifrados == null || hashFirmado == null) {
+                ui.logAlerta("Mensaje SECURE_DATA malformado", "Falta 'data' o 'signature'. Origen: " + msg.origen);
+                return;
+            }
+            byte[] hashRecibido = CryptoManager.decrypt(clavePublicaEmisor, hashFirmado, "RSA");
+            byte[] hashCalculado = CryptoManager.hash(datosCifrados, this.hashAlgorithm);
+
+            if (!Arrays.equals(hashRecibido, hashCalculado)) {
+                ui.logAlerta("FALLO DE INTEGRIDAD en SECURE_DATA", "El hash del mensaje no coincide. El mensaje pudo haber sido alterado. Origen: " + msg.origen);
+                return;
+            }
+            byte[] datosPlano = CryptoManager.decrypt(claveDeSesion, datosCifrados, "AES");
+            ui.logEvento(Color.MAGENTA, String.format("<< [SECURE_DATA] Recibido de %s (ID: %d)", msg.origen, msg.id), new String(datosPlano));
+        } catch (Exception e) {
+            ui.logAlerta("Error de criptografía en SECURE_DATA", e.getMessage());
+        }
+    }
+
+
+    // --- Lógica de Enrutamiento y Envío (Iniciada por la UI) ---
+
+    private static class InfoRuta {
+        final String ip;
+        final int puerto;
+        final String siguienteSalto;
+        InfoRuta(String ip, int puerto, String siguienteSalto) {
+            this.ip = ip;
+            this.puerto = puerto;
+            this.siguienteSalto = siguienteSalto;
+        }
+    }
+
+    private InfoRuta resolverSiguienteSalto(String destinoFinal) {
+        String siguienteSalto = config.getTablaRutas().get(destinoFinal);
+        if (siguienteSalto == null) {
+            if (config.getPuertosDispositivos().containsKey(destinoFinal)) {
+                siguienteSalto = destinoFinal; // Es un vecino directo
+            } else {
+                ui.logError("Error: No hay ruta definida para " + destinoFinal);
+                return null;
+            }
+        }
+        Integer puertoDestino = config.getPuertosDispositivos().get(siguienteSalto);
+        String ipDestino = config.getIpsDispositivos().get(siguienteSalto);
+        if (puertoDestino == null || ipDestino == null) {
+            ui.logError("Error: No tengo info de IP/Puerto para el salto '" + siguienteSalto + "'. Revise config.");
+            return null;
+        }
+        return new InfoRuta(ipDestino, puertoDestino, siguienteSalto);
+    }
 
     protected void reenviarMensaje(Mensaje msg) {
-        if (msg.ttl <= 1) { logEvento(Color.RED, "! [TTL Expirado] Descartando mensaje para " + msg.destino, msg.contenido); return; }
-        String siguienteSalto = tablaRutas.get(msg.destino);
-        if (siguienteSalto == null) { logEvento(Color.RED, "! [Error de Ruta] No sé cómo reenviar hacia " + msg.destino, null); return; }
-        Integer puertoDestino = puertosDispositivos.get(siguienteSalto);
-        String ipDestino = ipsDispositivos.get(siguienteSalto);
-        if (puertoDestino == null || ipDestino == null) { logEvento(Color.RED, "Error: No tengo info de IP/Puerto para '" + siguienteSalto + "'", null); return; }
-        try (Socket socket = new Socket(ipDestino, puertoDestino); ObjectOutputStream out = new ObjectOutputStream(socket.getOutputStream())) {
-            msg.ttl--;
-            out.writeObject(msg);
-            out.flush();
-            logEvento(Color.YELLOW, String.format(".. [%s] Reenviado hacia %s (via %s, TTL: %d)", msg.tipo.toUpperCase(), msg.destino, siguienteSalto, msg.ttl), msg.contenido);
-        } catch (IOException e) { e.printStackTrace(); }
-    }
-
-    protected void enviarMensaje(String destino, String tipo, String contenido, boolean esInterno) {
-        String siguienteSalto = tablaRutas.get(destino);
-        if (siguienteSalto == null) { System.out.println(Color.RED + "Error: No hay ruta definida para " + destino + Color.RESET); return; }
-        Integer puertoDestino = puertosDispositivos.get(siguienteSalto);
-        String ipDestino = ipsDispositivos.get(siguienteSalto);
-        if (puertoDestino == null || ipDestino == null) { System.out.println(Color.RED + "Error: No tengo info de IP/Puerto para '" + siguienteSalto + "'. Revise config." + Color.RESET); return; }
-        try (Socket socket = new Socket(ipDestino, puertoDestino); ObjectOutputStream out = new ObjectOutputStream(socket.getOutputStream())) {
-            long nuevoId = ++messageIdCounter;
-            if (tipo.equalsIgnoreCase("PONG")) nuevoId = Long.parseLong(contenido);
-            Mensaje msg = new Mensaje(tipo, nombre, destino, contenido, nuevoId, TTL_INICIAL);
-            out.writeObject(msg);
-            out.flush();
-            String header, color = esInterno ? Color.CYAN : Color.BLUE;
-            if (esInterno) {
-                header = String.format(">> [%s] Mensaje interno a %s", tipo.toUpperCase(), destino);
-            } else {
-                header = String.format(">> [%s] Enviado a %s (via %s)", tipo.toUpperCase(), destino, siguienteSalto);
-            }
-            logEvento(color, header, esInterno ? null : contenido);
-        } catch (IOException e) { e.printStackTrace(); }
-    }
-
-    protected void enviarMensaje(String destino, String tipo, String contenido) {
-        tipo = tipo.toUpperCase();
-        if (tipo.equals("DATA") || tipo.equals("HELLO")) {
-            if (tipo.equals("DATA")) {
-                // La lógica de expiración se mantiene, pero ya no hay alerta proactiva
-                long tiempoDesdeContacto = System.currentTimeMillis() - ultimaDataPorDestino.getOrDefault(destino, 0L);
-                if (saludoPendientePorDestino.getOrDefault(destino, true) || tiempoDesdeContacto > 15000) {
-                    System.out.println(Color.RED + "\nError: Debes (re)iniciar una sesión con 'HELLO' hacia " + destino + Color.RESET);
-                    System.out.print(Color.GREEN + "[" + nombre + "]> " + Color.RESET);
-                    return;
-                }
-            }
-            ultimaDataPorDestino.put(destino, System.currentTimeMillis());
-            saludoPendientePorDestino.put(destino, false);
+        if (msg.ttl <= 1) {
+            ui.logEvento(Color.RED, "! [TTL Expirado] Descartando mensaje para " + msg.destino, null);
+            return;
         }
-        if (tipo.equals("PING")) pingsEnviados.put(messageIdCounter + 1, System.currentTimeMillis());
-        if (tipo.equals("TRACE")) contenido = this.nombre;
-        enviarMensaje(destino, tipo, contenido, false);
+        InfoRuta ruta = resolverSiguienteSalto(msg.destino);
+        if (ruta == null) {
+            ui.logEvento(Color.RED, "! [Error de Ruta] No sé cómo reenviar hacia " + msg.destino, null);
+            return;
+        }
+        msg.ttl--;
+        gestorRed.enviar(msg, ruta.ip, ruta.puerto);
+        ui.logEvento(Color.YELLOW, String.format(".. [%s] Reenviado hacia %s (via %s, TTL: %d)", msg.tipo.toUpperCase(), msg.destino, ruta.siguienteSalto, msg.ttl), null);
     }
 
-    private void limpiarConsola() {
+
+
+    @Override
+    public void manejarHello(String destino) {
+        PublicKey clavePublicaDestino = clavesPublicas.get(destino);
+
+        // Lógica de automatización
+        if (clavePublicaDestino == null) {
+            ui.logEvento(Color.YELLOW, "Clave pública de " + destino + " no encontrada.", "Solicitando clave automáticamente antes del HELLO...");
+            helloPendiente.put(destino, true);
+            InfoRuta ruta = resolverSiguienteSalto(destino);
+            if (ruta == null) return;
+            // La lógica de `manejarGetkey` (solicitar la clave) vive aquí ahora
+            Mensaje msg = new Mensaje("KEY_REQUEST", config.getNombre(), destino, "", ++messageIdCounter, config.getTtlInicial());
+            gestorRed.enviar(msg, ruta.ip, ruta.puerto);
+            return; // Espera a que KEY_REPLY llame a manejarHello de nuevo
+        }
+
+        // Si la clave existe, continúa
+        InfoRuta ruta = resolverSiguienteSalto(destino);
+        if (ruta == null) return;
+
+        try {
+            SecretKey claveDeSesion = CryptoManager.generateAesKey(config.getAesKeySize());
+            clavesDeSesion.put(destino, claveDeSesion);
+            sessionActivityTimestamps.put(destino, System.currentTimeMillis()); // Inicia timer
+            byte[] claveSesionBytes = claveDeSesion.getEncoded();
+            byte[] claveSesionCifrada = CryptoManager.encrypt(clavePublicaDestino, claveSesionBytes, "RSA");
+            byte[] hashClave = CryptoManager.hash(claveSesionBytes, this.hashAlgorithm);
+            byte[] hashFirmado = CryptoManager.encrypt(miClavePrivada, hashClave, "RSA");
+
+            Map<String, byte[]> contenido = new HashMap<>();
+            contenido.put("sessionKey", claveSesionCifrada);
+            contenido.put("signature", hashFirmado);
+            contenido.put("senderPublicKey", miClavePublica.getEncoded()); // Envía clave pública
+
+            Mensaje msg = new Mensaje("SECURE_HELLO", config.getNombre(), destino, contenido, ++messageIdCounter, config.getTtlInicial());
+            gestorRed.enviar(msg, ruta.ip, ruta.puerto);
+            ui.logEvento(Color.MAGENTA, ">> [SECURE_HELLO] Enviado a " + destino + " (via " + ruta.siguienteSalto + ")", null);
+
+        } catch (Exception e) {
+            ui.logAlerta("Error al iniciar sesión segura", e.getMessage());
+        }
+    }
+
+    @Override
+    public void manejarData(String destino, String mensaje) {
+        checkSessionTimeout(destino); // Comprueba timeout
+        SecretKey claveDeSesion = clavesDeSesion.get(destino);
+        if (claveDeSesion == null) {
+            ui.logError("\nError: No hay una sesión segura con " + destino + ". Usa 'hello " + destino + "' primero.");
+            return;
+        }
+        sessionActivityTimestamps.put(destino, System.currentTimeMillis()); // Reinicia timer
+
+        InfoRuta ruta = resolverSiguienteSalto(destino);
+        if (ruta == null) return;
+
+        try {
+            byte[] datosCifrados = CryptoManager.encrypt(claveDeSesion, mensaje.getBytes(), "AES");
+            byte[] hashCifrado = CryptoManager.hash(datosCifrados, this.hashAlgorithm);
+            byte[] hashFirmado = CryptoManager.encrypt(miClavePrivada, hashCifrado, "RSA");
+
+            Map<String, byte[]> contenido = new HashMap<>();
+            contenido.put("data", datosCifrados);
+            contenido.put("signature", hashFirmado);
+
+            Mensaje msg = new Mensaje("SECURE_DATA", config.getNombre(), destino, contenido, ++messageIdCounter, config.getTtlInicial());
+            gestorRed.enviar(msg, ruta.ip, ruta.puerto);
+            ui.logEvento(Color.MAGENTA, ">> [SECURE_DATA] Enviado a " + destino + " (via " + ruta.siguienteSalto + ")", "Cifrado: " + mensaje);
+
+        } catch (Exception e) {
+            ui.logAlerta("Error al enviar datos seguros", e.getMessage());
+        }
+    }
+
+    @Override
+    public void manejarPing(String destino) {
+        InfoRuta ruta = resolverSiguienteSalto(destino);
+        if (ruta == null) return;
+        long nuevoId = ++messageIdCounter;
+        pingsEnviados.put(nuevoId, System.currentTimeMillis());
+        Mensaje msg = new Mensaje("PING", config.getNombre(), destino, String.valueOf(nuevoId), nuevoId, config.getTtlInicial());
+        gestorRed.enviar(msg, ruta.ip, ruta.puerto);
+        ui.logEvento(Color.CYAN, ">> [PING] Enviado a " + destino + " (via " + ruta.siguienteSalto + ")", null);
+    }
+
+    @Override
+    public void manejarClear() {
         for (int i = 0; i < 50; i++) System.out.println();
     }
 
-    protected void consola() {
-        Scanner sc = new Scanner(System.in);
-        while (true) {
-            System.out.print(Color.GREEN + "[" + nombre + "]> " + Color.RESET);
-            String linea = sc.nextLine();
-            if (linea.trim().isEmpty()) continue;
-            String[] partes = linea.split(" ", 3);
-            String comando = partes[0].toLowerCase();
-
-            switch (comando) {
-                case "show":
-                    if (partes.length < 2) { System.out.println(Color.RED + "Uso: show <route|devices|sessions>" + Color.RESET); break; }
-                    switch(partes[1].toLowerCase()) {
-                        case "route":
-                            System.out.println(Color.CYAN + "\n--- Tabla de Enrutamiento para " + nombre + " ---" + Color.RESET);
-                            System.out.println(String.format("%-15s %-15s", "Destino", "Siguiente Salto"));
-                            System.out.println("-".repeat(31));
-                            tablaRutas.forEach((k, v) -> System.out.println(String.format("%-15s %-15s", k, v)));
-                            System.out.println("-".repeat(31) + "\n");
-                            break;
-                        case "devices":
-                            System.out.println(Color.CYAN + "\n--- Dispositivos Conocidos en la Red ---" + Color.RESET);
-                            System.out.println(String.format("%-10s %-20s", "Nombre", "Dirección"));
-                            System.out.println("-".repeat(31));
-                            ipsDispositivos.forEach((k, v) -> System.out.println(String.format("%-10s %-20s", k, v + ":" + puertosDispositivos.get(k))));
-                            System.out.println("-".repeat(31) + "\n");
-                            break;
-                        case "sessions":
-                            System.out.println(Color.CYAN + "\n--- Sesiones Activas (HELLO establecido) ---" + Color.RESET);
-                            if (saludoPendientePorDestino.isEmpty()) { System.out.println("No hay sesiones activas."); }
-                            else { saludoPendientePorDestino.keySet().forEach(System.out::println); }
-                            System.out.println();
-                            break;
-                        default: System.out.println(Color.RED + "Uso: show <route|devices|sessions>" + Color.RESET);
-                    }
-                    break;
-                case "ping":
-                    if (partes.length < 2) { System.out.println(Color.RED + "Uso: ping <destino>" + Color.RESET); break; }
-                    enviarMensaje(partes[1], "PING", "");
-                    break;
-                case "trace":
-                    if (partes.length < 2) { System.out.println(Color.RED + "Uso: trace <destino>" + Color.RESET); break; }
-                    enviarMensaje(partes[1], "TRACE", "");
-                    break;
-                case "broadcast":
-                    if (partes.length < 3) { System.out.println(Color.RED + "Uso: broadcast <TIPO> <mensaje>" + Color.RESET); break; }
-                    String tipoBroadcast = partes[1].toUpperCase();
-                    if (!tipoBroadcast.equals("HELLO") && !tipoBroadcast.equals("DATA")) { System.out.println(Color.RED + "Error: El tipo de broadcast solo puede ser HELLO o DATA." + Color.RESET); break; }
-                    System.out.println("Enviando broadcast de tipo " + tipoBroadcast + "...");
-                    for (String destino : ipsDispositivos.keySet()){ if(!destino.equals(this.nombre)) { enviarMensaje(destino, tipoBroadcast, partes[2]); } }
-                    break;
-                case "cls":
-                case "clear":
-                    limpiarConsola();
-                    break;
-                case "help":
-                    System.out.println(Color.YELLOW + "\n======================== GUÍA DEL PROTOCOLO =======================" + Color.RESET);
-                    System.out.println("Este programa simula una red. La topología se carga desde 'network_config.txt'.\n");
-                    System.out.println(Color.CYAN + "COMANDOS DE COMUNICACIÓN:" + Color.RESET);
-                    System.out.println(Color.GREEN + "  HELLO <dest> <msg>" + Color.RESET + "      - Inicia o refresca una sesión de 15s con un dispositivo.");
-                    System.out.println(Color.GREEN + "  DATA <dest> <msg>" + Color.RESET + "       - Envía datos a un destino con una sesión activa.");
-                    System.out.println(Color.GREEN + "  broadcast <TIPO> <msg>" + Color.RESET + " - Envía un HELLO o DATA a todos los demás dispositivos.\n");
-                    System.out.println(Color.CYAN + "COMANDOS DE RED (UTILIDADES):" + Color.RESET);
-                    System.out.println(Color.GREEN + "  ping <dest>" + Color.RESET + "            - Comprueba la conectividad y mide la latencia.");
-                    System.out.println(Color.GREEN + "  trace <dest>" + Color.RESET + "           - Muestra la ruta que toma un paquete.\n");
-                    System.out.println(Color.CYAN + "COMANDOS DE INSPECCIÓN:" + Color.RESET);
-                    System.out.println(Color.GREEN + "  show route" + Color.RESET + "           - Muestra la tabla de enrutamiento.");
-                    System.out.println(Color.GREEN + "  show devices" + Color.RESET + "         - Lista todos los dispositivos de la red.");
-                    System.out.println(Color.GREEN + "  show sessions" + Color.RESET + "        - Muestra tus conversaciones activas.\n");
-                    System.out.println(Color.CYAN + "OTROS COMANDOS:" + Color.RESET);
-                    System.out.println(Color.GREEN + "  clear / cls" + Color.RESET + "          - Limpia la pantalla de la consola.");
-                    System.out.println(Color.GREEN + "  exit" + Color.RESET + "                 - Cierra este dispositivo.");
-                    System.out.println(Color.YELLOW + "=====================================================================\n" + Color.RESET);
-                    break;
-                case "exit":
-                    System.exit(0);
-                    break;
-                default:
-                    if (partes.length < 3) { System.out.println(Color.RED + "Comando o formato de mensaje inválido. Usa 'help'." + Color.RESET); continue; }
-                    enviarMensaje(partes[1], partes[0], partes[2]);
-            }
-        }
+    @Override
+    public void manejarExit() {
+        System.exit(0);
     }
 }

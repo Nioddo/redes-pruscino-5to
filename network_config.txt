@@ -1,44 +1,62 @@
-# ===================================================
-#      Archivo de Configuración de la Red
-# ===================================================
-#
-# Define la topología completa de la red.
-# Todos los dispositivos leen este archivo al iniciar.
+# ==================================
+# Configuración General de Cripto
+# ==================================
+[Crypto]
+rsa_key_size=2048
+aes_key_size=256
+hash_algorithm=SHA-256
 
-# --- Definición Global de Dispositivos ---
-# Cada dispositivo debe estar listado aquí para que los demás sepan cómo encontrarlo.
-# Formato: Nombre=IP:Puerto
+# ==================================
+# Configuración General de Red
+# ==================================
+[Network]
+ttl_inicial=15
+
+# ==================================
+# Definición de Dispositivos (IP y Puerto)
+# ==================================
 [Devices]
 PC1=localhost:5001
 PC2=localhost:5002
 PC3=localhost:5003
 PC4=localhost:5000
 
-# --- Tablas de Enrutamiento para cada Dispositivo ---
-# Para cada dispositivo, se define a dónde debe enviar un paquete
-# para llegar a un destino específico.
-# Formato: Destino=Siguiente_Salto
-
+# ==================================
+# Configuración Específica de PC1
+# ==================================
+[PC1 Config]
+puerto=5001
 [PC1 Routes]
-# Rutas para PC1
 PC2=PC2
-PC4=PC4
 PC3=PC2
+PC4=PC4
 
+# ==================================
+# Configuración Específica de PC2
+# ==================================
+[PC2 Config]
+puerto=5002
 [PC2 Routes]
-# Rutas para PC2
 PC1=PC1
 PC3=PC3
-PC4=PC1
+PC4=PC4
 
+# ==================================
+# Configuración Específica de PC3
+# ==================================
+[PC3 Config]
+puerto=5003
 [PC3 Routes]
-# Rutas para PC3
+PC1=PC2
 PC2=PC2
 PC4=PC4
-PC1=PC4
 
+# ==================================
+# Configuración Específica de PC4
+# ==================================
+[PC4 Config]
+puerto=5000
 [PC4 Routes]
-# Rutas para PC4
 PC1=PC1
-PC3=PC3
-PC2=PC1
+PC2=PC2
+PC3=PC2
